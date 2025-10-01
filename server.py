@@ -3,10 +3,10 @@ from common import SERVER_IP, SERVER_PORT
 
 import socket
 import threading
+import pyotp
 
-#Diccionario de clientes conectados
-clients={} #Username->conn
-lock=threading.Lock() #Para evitar condiciones de carrera
+#Clave compartida para OTP
+SECRET = "JBSWY3DPEHPK3PXP"
 
 
 class ChatServer:
@@ -17,6 +17,7 @@ class ChatServer:
     self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     self.clients={} #Username->conn
     self.lock=threading.Lock() #Para evitar condiciones de carrera
+    self.totp = pyotp.TOTP(SECRET)
 
   def start(self):
     self.server_socket.bind((self.ip, self.port))
@@ -87,7 +88,7 @@ class ClientHandler:
 
   def run(self):
     try:
-      self.conn.sendall("Bienvenido al chat! Por favor, ingresa tu nombre de usuario: ".encode('utf-8'))
+      #1. Pedir y verificar el nombre de usuario
       raw=self.conn.recv(1024)
       if not raw:
         self.conn.close()
@@ -97,16 +98,30 @@ class ClientHandler:
         self.conn.close()
         return
       
+      #2. Pedir y verificar el código TOTP
+      self.conn.sendall(b'OTP?')
+      raw=self.conn.recv(1024)
+      if not raw:
+        return
+      otp_code=raw.decode('utf-8').strip()
+
+      if not self.server.totp.verify(otp_code):
+        self.conn.sendall(b'OTP_INVALID')
+        self.conn.close()
+        return
+      
+      #3. Registrar usuario
+      
       if not self.server.register(username,self.conn):
         self.conn.sendall(f"[SERVIDOR]:El nombre de usuario '{username}' ya está en uso. Conexión cerrada.\n".encode('utf-8'))
         self.conn.close()
         return
       self.username=username
-      print(f"[SERVIDOR]:Usuario '{self.username}' registrado desde {self.addr}")
+      print(f"[SERVIDOR]:Usuario '{self.username}' conectado(OTP OK) registrado desde {self.addr}")
       self.server.broadcast(f"[SERVIDOR]:{self.username} se ha unido al chat.\n", exclude_conn=self.conn)
       self.conn.sendall(f"[SERVIDOR]:Bienvenido al chat, {self.username}!\n".encode('utf-8'))
 
-      #Loop principal de recepción de mensajes
+      #4. Loop principal de recepción de mensajes
       while True:
         data=self.conn.recv(4096)
         if not data:
