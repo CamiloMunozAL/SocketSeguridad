@@ -1,12 +1,23 @@
 # Cliente de Chat básico
 
 import socket
+import struct
 import threading
 import pyotp
 from common import SERVER_IP, SERVER_PORT
+from crypto_utilsv2 import rsa_encrypt, generate_aes_key
 
 #Clave compartida para OTP
 SECRET = "JBSWY3DPEHPK3PXP"
+
+def recv_exact(conn,n):
+  buf=b""
+  while len(buf)<n:
+    chunk=conn.recv(n-len(buf))
+    if not chunk:
+      raise ConnectionError("Conexión cerrada prematuramente")
+    buf+=chunk
+  return buf
 
 class ChatClient:
   def __init__(self, server_ip=SERVER_IP, server_port=SERVER_PORT):
@@ -16,6 +27,7 @@ class ChatClient:
     self.username=None
     self.stop_event=threading.Event()
     self.totp = pyotp.TOTP(SECRET)
+    self.session_key=None
 
   def start(self):
     self.socket.connect((self.server_ip, self.server_port))
@@ -33,11 +45,36 @@ class ChatClient:
     print(f"[CLIENTE]:Generando OTP actual: {otp_code}")
     self.socket.sendall(str(otp_code).encode('utf-8'))
 
-    # 3. si otp invalido servidor cierra conexion
+    # 3. Recibir public key 
+    size_raw=recv_exact(self.socket,4)
+    size=struct.unpack('>I',size_raw)[0]
+    pub_key=recv_exact(self.socket,size)
+    print(f"[CLIENTE]:Clave pública RSA recibida ({len(pub_key)} bytes)")
+
+    # 4. Generar clave de sesión AES
+    session_key = generate_aes_key(16)  # AES-128
+    enc=rsa_encrypt(pub_key, session_key)
+    #Enviar longitud + ciphertext
+    self.socket.sendall(struct.pack('>I',len(enc)))
+    self.socket.sendall(enc)
+
+    # 5. Recibir confirmación de sesión
+    resp=self.socket.recv(1024)
+    if not resp:
+      print("[CLIENTE]:Cliente sin respuesta del servidor")
+      return
+    if resp == b'SESSION_OK':
+      self.session_key=session_key
+      print("[CLIENTE]:Handshake OK, Session key establecida")
+    else:
+      print("[CLIENTE]:Error estableciendo clave de sesión. Respuesta del servidor:", resp)
+      return
+
+    #Inicio hilo de escucha
+    # Hilo para recibir mensajes
+    listener=threading.Thread(target=self.listen, daemon=True)
+    listener.start()
     try:
-      # Hilo para recibir mensajes
-      listener=threading.Thread(target=self.listen, daemon=True)
-      listener.start()
       while not self.stop_event.is_set():
         message=input("")
         if not message:

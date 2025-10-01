@@ -1,12 +1,23 @@
 #Servidor Chat basico
 from common import SERVER_IP, SERVER_PORT
+from crypto_utilsv2 import generate_rsa_keys, rsa_decrypt
 
 import socket
 import threading
 import pyotp
+import struct
 
 #Clave compartida para OTP
 SECRET = "JBSWY3DPEHPK3PXP"
+
+def recv_exact(conn,n):
+  buf=b""
+  while len(buf)<n:
+    chunk=conn.recv(n-len(buf))
+    if not chunk:
+      raise ConnectionError("Conexión cerrada prematuramente")
+    buf+=chunk
+  return buf
 
 
 class ChatServer:
@@ -16,8 +27,13 @@ class ChatServer:
     self.server_socket=socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     self.clients={} #Username->conn
+    self.sessions={} #Username->session_key
     self.lock=threading.Lock() #Para evitar condiciones de carrera
     self.totp = pyotp.TOTP(SECRET)
+
+    #Generacion par RSA
+    self.private_key, self.public_key = generate_rsa_keys()
+    print(f"[SERVIDOR]:Clave pública RSA generada ({len(self.public_key)} bytes)")
 
   def start(self):
     self.server_socket.bind((self.ip, self.port))
@@ -45,6 +61,7 @@ class ChatServer:
   def unregister(self, username):
     with self.lock:
       self.clients.pop(username,None)
+      self.sessions.pop(username,None)
 
   def broadcast(self, message, exclude_conn=None):
     with self.lock:
@@ -59,6 +76,7 @@ class ChatServer:
           except:
             pass
           self.clients.pop(username,None)
+          self.sessions.pop(username,None)
           print(f"[SERVIDOR]:Error enviando a {username}, desconectado. Error: {e}")
           self.broadcast(f"[SERVIDOR]:{username} ha sido desconectado por error.\n")
 
@@ -75,6 +93,7 @@ class ChatServer:
           except:
             pass
           self.clients.pop(target,None)
+          self.sessions.pop(target,None)
           print(f"[SERVIDOR]:Error enviando a {target}, desconectado. Error: {e}")
           self.broadcast(f"[SERVIDOR]:{target} ha sido desconectado por error.\n")
       return False
@@ -91,11 +110,9 @@ class ClientHandler:
       #1. Pedir y verificar el nombre de usuario
       raw=self.conn.recv(1024)
       if not raw:
-        self.conn.close()
         return
       username=raw.decode('utf-8').strip()
       if not username:
-        self.conn.close()
         return
       
       #2. Pedir y verificar el código TOTP
@@ -116,22 +133,55 @@ class ClientHandler:
         self.conn.sendall(f"[SERVIDOR]:El nombre de usuario '{username}' ya está en uso. Conexión cerrada.\n".encode('utf-8'))
         self.conn.close()
         return
+      
       self.username=username
       print(f"[SERVIDOR]:Usuario '{self.username}' conectado(OTP OK) registrado desde {self.addr}")
-      self.server.broadcast(f"[SERVIDOR]:{self.username} se ha unido al chat.\n", exclude_conn=self.conn)
-      self.conn.sendall(f"[SERVIDOR]:Bienvenido al chat, {self.username}!\n".encode('utf-8'))
+      
+      #4. RSA handshake: enviar clave pública al cliente
+      pub=self.server.public_key
+      self.conn.sendall(struct.pack('>I',len(pub)))
+      self.conn.sendall(pub)
 
-      #4. Loop principal de recepción de mensajes
+      #5. recibir clave de sesion cifrada con RSA
+      size_raw=recv_exact(self.conn,4)
+      size=struct.unpack('>I',size_raw)[0]
+      enc_session_key=recv_exact(self.conn,size)
+
+      #6. descifrar clave de sesion con RSA
+      try:
+        session_key = rsa_decrypt(self.server.private_key, enc_session_key)
+      except Exception as e:
+        print(f"[SERVIDOR]:Error al descifrar la clave de sesión: {e}")
+        self.conn.sendall(b'SESSION_FAIL')
+        self.server.unregister(username)
+        self.conn.close()
+        return
+      
+      if len(session_key) != 16:
+        print(f"[SERVIDOR]:Clave de sesión inválida (tamaño incorrecto) {len(session_key)}")
+
+      #Guardar clave de sesión asociada al usuario
+      with self.server.lock:
+        self.server.sessions[username] = session_key
+
+      #Confirmar al cliente que todo está OK
+      self.conn.sendall(b'SESSION_OK')
+      #Fin handshake RSA/AES, ahora la clave de sesión AES está en self.server.sessions[username]
+
+      #Mensaje de bienvenida
+      self.conn.sendall(f"[SERVIDOR]:Bienvenido al chat, {self.username}!\n".encode('utf-8'))
+      self.server.broadcast(f"[SERVIDOR]:{self.username} se ha unido al chat.\n", exclude_conn=self.conn)
+
+      #7. Loop principal de recepción de mensajes
       while True:
         data=self.conn.recv(4096)
         if not data:
           break
         message=data.decode('utf-8').strip()
-        text=data.decode('utf-8').strip()
 
         #Mensajes privados: empeza con @usuario mensaje
-        if text.startswith('@'):
-          parts=text[1:].split(' ',1)
+        if message.startswith('@'):
+          parts=message[1:].split(' ',1)
           if len(parts)<2:
             self.conn.sendall("[SERVIDOR]:Formato de mensaje privado inválido. Usa @usuario mensaje\n".encode('utf-8'))
             continue
