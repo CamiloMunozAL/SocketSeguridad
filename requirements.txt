@@ -1,0 +1,2 @@
+pycryptodome>=3.15.0  # Para RSA y AES
+pyotp>=2.6.0         # Para códigos OTP
